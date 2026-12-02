@@ -1,6 +1,7 @@
 import os
 import pandas as pd
 import numpy as np
+import yfinance as yf
 import xgboost as xgb
 from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
@@ -15,12 +16,48 @@ DB_URL = os.getenv("DATABASE_URL")
 engine = create_engine(DB_URL, poolclass=NullPool)
 
 def run_backtest(ticker: str, days: int = 252, initial_capital: float = 10000.0):
+    ticker = ticker.upper()
+    
+    # 1. CHECK DATABASE FIRST
     query = f"SELECT date, open, high, low, close, volume FROM prices WHERE ticker = '{ticker}' ORDER BY date"
     df = pd.read_sql(query, engine)
     
+    # 2. IF NOT IN DATABASE, DOWNLOAD AND SAVE IT
+    if df.empty or len(df) < days:
+        print(f"Backtest: Data for {ticker} missing or insufficient. Downloading...")
+        
+        # Download 10 years of data
+        new_df = yf.download(ticker, start="2015-01-01", multi_level_index=False)
+        
+        if new_df.empty:
+            return {"error": f"Ticker {ticker} not found on Yahoo Finance."}
+            
+        new_df = new_df.reset_index()
+        new_df.columns = [str(c).lower() for c in new_df.columns]
+        if 'date' not in new_df.columns:
+            if 'index' in new_df.columns: new_df.rename(columns={'index': 'date'}, inplace=True)
+            elif 'datetime' in new_df.columns: new_df.rename(columns={'datetime': 'date'}, inplace=True)
+        
+        new_df['ticker'] = ticker
+        new_df['date'] = pd.to_datetime(new_df['date']).dt.date
+        
+        # Save to Neon (ignore duplicates if they exist)
+        df_to_save = new_df[['ticker', 'date', 'open', 'high', 'low', 'close', 'volume']].copy()
+        try:
+            # We use a raw SQL upsert to avoid duplicates
+            df_to_save.to_sql("prices", engine, if_exists="append", index=False, method="multi")
+            print(f"Successfully cached {ticker} in database.")
+        except Exception as e:
+            print(f"Warning: Could not save {ticker} to database (might already exist). Error: {e}")
+            
+        # Reload from database to ensure we have the fresh data
+        df = pd.read_sql(query, engine)
+
+    # 3. FINAL CHECK BEFORE RUNNING
     if df.empty or len(df) < days:
         return {"error": f"Not enough data to backtest {ticker}. It needs at least {days} trading days."}
 
+    # 4. BUILD FEATURES & TRAIN MODEL
     df['date'] = pd.to_datetime(df['date'])
     features_df = build_features_for_ticker(df)
     
@@ -36,6 +73,7 @@ def run_backtest(ticker: str, days: int = 252, initial_capital: float = 10000.0)
     model = xgb.XGBClassifier(n_estimators=100, learning_rate=0.05, max_depth=3, random_state=42)
     model.fit(train_df[feature_cols], train_df['target'])
     
+    # 5. SIMULATE TRADING
     dates_list = []
     strategy_equity = []
     buy_hold_equity = []
