@@ -11,15 +11,14 @@ from pydantic import BaseModel
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
 from dotenv import load_dotenv
-from transformers import pipeline
 import sys
 import datetime
-from src.serve.orb_backtest import run_orb_backtest
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from features.build_features import build_features_for_ticker
 from serve.backtest import run_backtest
 from serve.ema_backtest import run_ema_backtest
+from serve.orb_backtest import run_orb_backtest
 
 load_dotenv()
 DB_URL = os.getenv("DATABASE_URL")
@@ -35,17 +34,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-print("Loading FinBERT...")
-finbert = pipeline("sentiment-analysis", model="ProsusAI/finbert")
-
 class TickerRequest(BaseModel):
     ticker: str
     horizon: int = 1
 
 class IntradayRequest(BaseModel):
-    ticker: str
-
-class NewsRequest(BaseModel):
     ticker: str
 
 def get_ticker_data_from_db(ticker: str):
@@ -250,48 +243,6 @@ def backtest_endpoint(ticker: str, days: int = 252):
         print(f"ERROR: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
-@app.post("/news")
-def get_news(request: NewsRequest):
-    try:
-        ticker = request.ticker.upper()
-        search_term = ticker.replace(".NS", "").replace(".BO", "")
-        
-        api_key = os.getenv("NEWS_API_KEY")
-        if not api_key:
-            raise ValueError("NEWS_API_KEY is missing in .env")
-
-        url = f"https://newsapi.org/v2/everything?q={search_term}&language=en&sortBy=publishedAt&pageSize=5&apiKey={api_key}"
-        response = requests.get(url)
-        
-        if response.status_code != 200:
-            raise ValueError("Failed to fetch news from NewsAPI. Check your API key.")
-            
-        articles = response.json().get("articles", [])
-        
-        results = []
-        for article in articles:
-            title = article.get("title", "")
-            if not title: continue
-                
-            sentiment = finbert(title[:512])[0]
-            label = sentiment['label']
-            score = sentiment['score']
-            final_score = score if label == "positive" else (-score if label == "negative" else 0.0)
-            
-            results.append({
-                "headline": title,
-                "sentiment": label.upper(),
-                "score": round(final_score, 2),
-                "source": article.get("source", {}).get("name"),
-                "url": article.get("url")
-            })
-            
-        return {"ticker": ticker, "news": results}
-        
-    except Exception as e:
-        print(f"ERROR: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
-
 @app.get("/ema_strategy")
 def ema_strategy_endpoint():
     try:
@@ -303,7 +254,6 @@ def ema_strategy_endpoint():
         print(f"ERROR: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
-
 @app.get("/orb_strategy")
 def orb_strategy_endpoint():
     try:
@@ -312,4 +262,5 @@ def orb_strategy_endpoint():
             raise HTTPException(status_code=400, detail=results["error"])
         return results
     except Exception as e:
+        print(f"ERROR: {e}")
         raise HTTPException(status_code=400, detail=str(e))

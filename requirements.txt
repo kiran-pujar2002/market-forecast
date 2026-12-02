@@ -12,5 +12,3 @@ uvicorn
 streamlit
 requests
 plotly
-transformers
-torch
